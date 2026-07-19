@@ -49,6 +49,28 @@ def replace_images_in_markdown_with_wikilinks(markdown_str: str, image_mapping: 
         )
     return updated_markdown
 
+def yaml_scalar(value: str) -> str:
+    """Return a conservative YAML scalar for frontmatter values."""
+    if re.fullmatch(r"[A-Za-z0-9_./#= -]+", value):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+def build_page_frontmatter(source_pdf: str, source_page: int, image_paths: list[str]) -> str:
+    pdf_page_url = f"raw/{source_pdf}#page={source_page}"
+    lines = [
+        "---",
+        f"source_pdf: {yaml_scalar(source_pdf)}",
+        f"source_page: {source_page}",
+        f"pdf_page_url: {yaml_scalar(pdf_page_url)}",
+    ]
+    if image_paths:
+        lines.append("images:")
+        lines.extend(f"  - {yaml_scalar(image_path)}" for image_path in image_paths)
+    else:
+        lines.append("images: []")
+    lines.append("---")
+    return "\n".join(lines)
+
 # --- Core Processing Logic ---
 
 def process_pdf(pdf_path: Path, api_key: str, session_output_dir: Path, page_separator: str | None = PAGE_SEPARATOR_DEFAULT) -> tuple[str, str, list[str], Path, Path]:
@@ -62,7 +84,7 @@ def process_pdf(pdf_path: Path, api_key: str, session_output_dir: Path, page_sep
         page_separator: Text to insert between pages. Use empty string to join pages without a separator.
 
     Returns:
-        A tuple (pdf_base_name, final_markdown_content, list_of_image_filenames, path_to_markdown_file, path_to_images_dir)
+        A tuple (pdf_base_name, final_markdown_content, list_of_asset_paths, path_to_markdown_file, path_to_assets_dir)
     Raises:
         Exception: For processing errors.
     """
@@ -79,8 +101,12 @@ def process_pdf(pdf_path: Path, api_key: str, session_output_dir: Path, page_sep
         counter += 1
 
     pdf_output_dir.mkdir(exist_ok=True)
-    images_dir = pdf_output_dir / "images"
-    images_dir.mkdir(exist_ok=True)
+    source_pdf_name = secure_filename(pdf_path.name)
+    assets_dir = pdf_output_dir / "assets"
+    raw_dir = pdf_output_dir / "raw"
+    assets_dir.mkdir(exist_ok=True)
+    raw_dir.mkdir(exist_ok=True)
+    shutil.copy2(pdf_path, raw_dir / source_pdf_name)
 
     client = Mistral(api_key=api_key)
     ocr_response: OCRResponse | None = None
@@ -118,14 +144,16 @@ def process_pdf(pdf_path: Path, api_key: str, session_output_dir: Path, page_sep
             print(f"  Warning: Could not save raw OCR JSON: {json_err}")
 
         # Process OCR Response -> Markdown & Images
-        global_image_counter = 1
         updated_markdown_pages = []
-        extracted_image_filenames = [] # Store filenames for preview
+        extracted_image_paths = [] # Store asset paths for preview
 
         print(f"  Extracting images and generating Markdown...")
         for page_index, page in enumerate(ocr_response.pages):
+            source_page = page_index + 1
             current_page_markdown = page.markdown
             page_image_mapping = {}
+            page_image_paths = []
+            page_image_counter = 1
 
             for image_obj in page.images:
                 base64_str = image_obj.image_base64
@@ -142,21 +170,25 @@ def process_pdf(pdf_path: Path, api_key: str, session_output_dir: Path, page_sep
 
                 original_ext = Path(image_obj.id).suffix
                 ext = original_ext if original_ext else ".png"
-                new_image_name = f"{pdf_base_sanitized}_p{page_index+1}_img{global_image_counter}{ext}"
-                global_image_counter += 1
+                new_image_name = f"page_{source_page:03}_img_{page_image_counter:03}{ext}"
+                page_image_counter += 1
+                asset_path = f"assets/{new_image_name}"
 
-                image_output_path = images_dir / new_image_name
+                image_output_path = assets_dir / new_image_name
                 try:
                     with open(image_output_path, "wb") as img_file:
                         img_file.write(image_bytes)
-                    extracted_image_filenames.append(new_image_name) # Add to list for preview
-                    page_image_mapping[image_obj.id] = new_image_name
+                    extracted_image_paths.append(asset_path) # Add to list for preview
+                    page_image_paths.append(asset_path)
+                    page_image_mapping[image_obj.id] = asset_path
                 except IOError as io_err:
                      print(f"  Warning: Could not write image file {image_output_path}: {io_err}")
                      continue
 
             updated_page_markdown = replace_images_in_markdown_with_wikilinks(current_page_markdown, page_image_mapping)
-            updated_markdown_pages.append(updated_page_markdown)
+            page_frontmatter = build_page_frontmatter(source_pdf_name, source_page, page_image_paths)
+            updated_page_document = f"{page_frontmatter}\n\n{updated_page_markdown}"
+            updated_markdown_pages.append(updated_page_document)
 
         separator = f"\n\n{page_separator}\n\n" if page_separator else "\n\n"
         final_markdown_content = separator.join(updated_markdown_pages)
@@ -177,7 +209,7 @@ def process_pdf(pdf_path: Path, api_key: str, session_output_dir: Path, page_sep
             print(f"  Warning: Could not delete file {uploaded_file.id} from Mistral: {delete_err}")
 
         # Return the actual content and image list now
-        return pdf_base_sanitized, final_markdown_content, extracted_image_filenames, output_markdown_path, images_dir
+        return pdf_base_sanitized, final_markdown_content, extracted_image_paths, output_markdown_path, assets_dir
 
     except Exception as e:
         error_str = str(e)
@@ -205,8 +237,6 @@ def create_zip_archive(source_dir: Path, output_zip_path: Path):
         with zipfile.ZipFile(output_zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
             for entry in source_dir.rglob('*'):
                 arcname = entry.relative_to(source_dir)
-                # Ensure arcname contains the 'images' folder if it exists
-                # Example: arcname should be 'images/my_image.png', not just 'my_image.png'
                 zipf.write(entry, arcname)
         print(f"  Successfully created ZIP: {output_zip_path}")
     except Exception as e:
@@ -285,7 +315,7 @@ def handle_process():
             file.save(temp_pdf_path)
 
             # Process PDF - Capture new return values
-            processed_pdf_base, markdown_content, image_filenames, md_path, img_dir = process_pdf(
+            processed_pdf_base, markdown_content, image_paths, md_path, assets_dir = process_pdf(
                 temp_pdf_path, api_key, session_output_dir, page_separator
             )
 
@@ -303,7 +333,7 @@ def handle_process():
                 "download_url": download_url,
                 "preview": {
                     "markdown": markdown_content,
-                    "images": image_filenames,
+                    "images": image_paths,
                     "pdf_base": processed_pdf_base # Use the sanitized base name returned by process_pdf
                 }
             })
@@ -338,15 +368,15 @@ def handle_process():
         }), 200
 
 # --- NEW ROUTE for serving images ---
-@app.route('/view_image/<session_id>/<pdf_base>/<filename>')
+@app.route('/view_image/<session_id>/<pdf_base>/<path:filename>')
 def view_image(session_id, pdf_base, filename):
     """Serves an extracted image file for inline display."""
     safe_session_id = secure_filename(session_id)
     safe_pdf_base = secure_filename(pdf_base)
-    safe_filename = secure_filename(filename)
+    safe_filename = secure_filename(Path(filename).name)
 
     # Construct path relative to the *pdf_base* specific output folder
-    directory = OUTPUT_FOLDER / safe_session_id / safe_pdf_base / "images"
+    directory = OUTPUT_FOLDER / safe_session_id / safe_pdf_base / "assets"
     file_path = directory / safe_filename
 
     # Security check
